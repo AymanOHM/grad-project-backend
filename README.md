@@ -1,124 +1,119 @@
-# Graduate Project Backend
+# AI Question Generator — Backend
 
-This repository contains the backend for the Graduate Project, built with Django and Django Rest Framework. It handles user authentication, curriculum management (file uploads and lesson creation), and AI-driven question generation using an event-driven architecture.
+Django REST backend for an AI-powered exam-prep tool. Students and teachers upload lesson material (PDFs), and the system generates practice questions — multiple choice, true/false, and short answer — in the style of the new Egyptian secondary-school (Thanaweya Amma) exam format.
 
-## Project Structure & Models
+Built as a graduation project at the Faculty of Engineering, Tanta University (2026) by a six-person team (backend, AI, and frontend), and demoed live at the graduation defense.
 
-The project is divided into three main applications:
-
-### 1. Authentication (`authentication`)
-Handles user management and role-based access. *Note: Authentication is actively managed by a separate team module.*
-
-### 2. Curriculum (`curriculum`)
-Manages projects, source files, and course lessons.
-
-**Models:**
-*   **`Project`**
-    *   `id`: UUID (PK)
-    *   `name`: string
-    *   `description`: text
-    *   `created_at`: DateTime
-    *   `owner`: ForeignKey -> `User`
-*   **`SourceFile`**
-    *   `id`: UUID (PK)
-    *   `owner`: ForeignKey -> `User`
-    *   `file_hash`: string
-    *   `file_url`: URL string
-    *   `file_name`: string
-    *   `file_type`: string
-    *   `uploaded_at`: DateTime
-*   **`Lesson`**
-    *   `id`: UUID (PK)
-    *   `project`: ForeignKey -> `Project`
-    *   `title`: string
-    *   `description`: text
-    *   `created_at`: DateTime
-*   **`LessonSource`**
-    *   `id`: UUID (PK)
-    *   `lesson`: ForeignKey -> `Lesson`
-    *   `source_file`: ForeignKey -> `SourceFile`
-    *   `extraction_config`: JSON
-    *   `order`: Integer
-
-### 3. Generators (`generators`)
-Handles the request and asynchronous generation of AI-driven questions. Heavy processing is dispatched via Celery message queues.
-
-**Models:**
-*   **`GenerationRequest`**
-    *   `id`: UUID (PK)
-    *   `lesson`: ForeignKey -> `Lesson`
-    *   `status`: Enum (`PENDING`, `PROCESSING`, `COMPLETED`, `FAILED`)
-    *   `requested_at`: DateTime
-    *   `completed_at`: DateTime (Nullable)
-    *   `error_log`: text (Nullable)
-*   **`GeneratedQuestion`**
-    *   `id`: UUID (PK)
-    *   `lesson`: ForeignKey -> `Lesson`
-    *   `question_type`: Enum (`mcq`, `tf`, `short_answer`)
-    *   `content`: Text (The question itself)
-    *   `correct_answer`: Text
-    *   `distractors`: JSONList (List of incorrect options)
-    *   `explanation`: Text
-    *   `created_at`: DateTime
-    *   `chunk_hash`: String (Reference to external inference microservice)
+**Stack:** Django · Django REST Framework · PostgreSQL · Celery · Redis · Docker Compose · JWT auth · drf-spectacular (OpenAPI) · deployed on Railway
 
 ---
 
-## API Contracts
+## Why it's asynchronous
 
-All API endpoints are protected via JWT authentication and strict Role-Based Access Control (Users can only read/edit records belonging to them/their projects).
+Question generation is slow: the AI service chunks the lesson, extracts main ideas, and runs model inference, which can take minutes per request. Doing that inside an HTTP request would tie up the web server and time out the client.
 
-### Curriculum App (`/api/curriculum/`)
+So the API never waits for the model. It records the request, hands the work to a background worker, and answers immediately with `202 Accepted`. The client polls for status until the questions are ready.
 
-| Endpoint | Method | Description | Request Body | Response Body |
-| :--- | :--- | :--- | :--- | :--- |
-| `/projects/` | `GET/POST` | List/Create Projects | `{ "name": "str", "description": "str" }` | `{ "id": "uuid", "name": "str", "owner": int... }` |
-| `/projects/{id}/` | `GET/PUT/DELETE` | Read/Update/Delete Project | `{ "name": "str" }` | Project Object |
-| `/source-files/` | `GET/POST` | List/Upload Source Files | FormData with `file`, `file_type`, etc. | Source File Object |
-| `/lessons/` | `GET/POST` | List/Create Lessons | `{ "project": "uuid", "title": "str" }` | Lesson Object |
-| `/lesson-sources/` | `GET/POST` | Context mapping of files to lessons | `{ "lesson": "uuid", "source_file": "uuid", "order": int }` | Lesson Source Object |
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant API as Django API
+    participant DB as PostgreSQL
+    participant Q as Redis (broker)
+    participant W as Celery worker
+    participant AI as AI service (Savaal)
 
-### Generators App (`/api/generators/`)
+    C->>API: POST /api/generators/generation-requests/
+    API->>DB: save request (PENDING)
+    API->>Q: enqueue task
+    API-->>C: 202 Accepted + request id
+    Q->>W: deliver task
+    W->>DB: status = PROCESSING
+    W->>AI: generate questions (batched)
+    AI-->>W: questions
+    W->>DB: save questions, status = COMPLETED
+    loop until finished
+        C->>API: GET /generation-requests/{id}/
+        API-->>C: current status
+    end
+    C->>API: GET /api/generators/generated-questions/
+```
 
-| Endpoint | Method | Description | Request Body | Response Body |
-| :--- | :--- | :--- | :--- | :--- |
-| `/generation-requests/` | `GET/POST` | Request question generation | `{ "lesson": "uuid" }` | `{ "id": "uuid", "status": "PENDING" ... }` (Status 202) |
-| `/generation-requests/{id}/` | `GET` | Poll request status | None | Single Request Object |
-| `/generated-questions/` | `GET` | Fetch completed questions | None | List of Question Objects |
+**Reliability details:**
+- **Batching.** Large requests are split so no single AI call asks for more than `AI_SERVICE_GENERATE_BATCH_SIZE` questions (default 10).
+- **Retries.** A failed task is retried up to 3 times, 30 seconds apart.
+- **Honest status.** A request ends as `COMPLETED`, `COMPLETED_WITH_ERRORS` (some question types failed), or `FAILED`, with the reason stored in `error_log`.
 
 ---
 
-## Question Generation Workflow (Asynchronous Event-Driven)
+## Project structure
 
-1.  **Preparation**: User creates a Project -> Lesson -> Uploads SourceFiles -> Links them via LessonSources.
-2.  **Request Initiation**: Client sends a POST to `/api/generators/generation-requests/` containing the `lesson` ID.
-3.  **Registration & Acknowledgment**: The API saves a `GenerationRequest` with `status="PENDING"`, dispatches a Celery background task, and returns `202 Accepted` immediately so the client doesn't hang.
-4.  **Background Processing**: 
-    - The Celery worker (`celery_worker` container via Redis) picks up the task.
-    - Status updates to `PROCESSING`.
-    - Coordinates extraction via the external AI microservice.
-5.  **Completion**:
-    - Returned content is saved as `GeneratedQuestion`s with microservice `chunk_hash` references.
-    - Request status updates to `COMPLETED` (or `FAILED` if errors occur).
-    - Client polls `/api/generators/generation-requests/{id}/` to detect completion, then fetches from `/api/generators/generated-questions/`.
+| App | Responsibility |
+|-----|----------------|
+| `authentication` | Registration, JWT login/refresh/logout, user profile |
+| `curriculum` | Projects, uploaded source files, lessons, and the file→lesson mapping; one-time AI setup of a project's lessons (upload → chunk → index) |
+| `generators` | Generation requests, per-lesson question settings, generated questions, question types; the Celery task that talks to the AI service |
+| `config` | Settings, URL routing, Celery app |
 
-## Railway Deployment
+---
 
-For Railway, run Celery in its own service and point it at the Redis service URL provided by Railway, not `localhost`.
+## Run it locally
 
-Recommended environment variables:
+Requires Docker and Docker Compose.
 
-- `DATABASE_URL`
-- `SECRET_KEY`
-- `DEBUG=False`
-- `ALLOWED_HOSTS=your-app.up.railway.app`
-- `REDIS_URL` or `REDIS_PRIVATE_URL`
-- `CELERY_BROKER_URL` and `CELERY_RESULT_BACKEND` if you want to override the Redis URL manually
+```bash
+git clone https://github.com/AI-Question-Generator/grad-project-backend.git
+cd grad-project-backend
+cp .env.example .env          # then set SECRET_KEY and AI_SERVICE_URL
+docker compose up --build
+```
 
-Recommended Celery start command:
+This starts four containers: `web` (Gunicorn on :8000, runs migrations on boot), `celery_worker`, `db` (PostgreSQL 15, exposed on :5431), and `redis`.
+
+Then open:
+- **API docs (Swagger):** http://localhost:8000/api/docs/
+- **Admin:** http://localhost:8000/admin/ (create a user with `docker compose exec web python manage.py createsuperuser`)
+
+> Question generation needs a reachable AI service at `AI_SERVICE_URL`. Without one, you can still exercise auth, curriculum, and request/status endpoints.
+
+---
+
+## API overview
+
+Every endpoint except register/login requires a JWT (`Authorization: Bearer <token>`), and users can only access their own projects and data. The full, always-current contract is in Swagger at `/api/docs/`.
+
+| Prefix | Main resources |
+|--------|----------------|
+| `/api/auth/` | `register/`, `login/`, `token/refresh/`, `logout/`, `profile/`, `change-password/` |
+| `/api/curriculum/` | `projects/` (plus `setup-status`), `source-files/`, `lessons/`, `lesson-sources/` |
+| `/api/generators/` | `generation-requests/` (create, poll), `generated-questions/`, `question-types/` |
+
+**Typical flow:** create a project → upload source files → create lessons and link files → wait for project AI setup → POST a generation request → poll its status → fetch the generated questions.
+
+---
+
+## Deploying on Railway
+
+Run the web app and the Celery worker as **separate Railway services** built from this repo, plus Railway's PostgreSQL and Redis plugins. Point Celery at Railway's Redis URL, not `localhost`.
+
+| Variable | Notes |
+|----------|-------|
+| `DATABASE_URL` | From the Railway PostgreSQL plugin |
+| `REDIS_URL` / `REDIS_PRIVATE_URL` | From the Railway Redis plugin; or set `CELERY_BROKER_URL` + `CELERY_RESULT_BACKEND` explicitly |
+| `SECRET_KEY`, `DEBUG=False` | |
+| `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS` | Your `*.up.railway.app` domain |
+| `AI_SERVICE_URL` | Base URL of the AI service |
+
+Worker start command:
 
 ```bash
 celery -A config worker -l info --concurrency=1
 ```
 
-If the worker still gets killed by Railway on a small instance, try `--pool=solo` as a fallback.
+On a small instance, if the worker is killed for memory, fall back to `--pool=solo`.
+
+---
+
+## Status
+
+Graduation project, completed and demoed in 2026. It is no longer actively maintained; the AI service it depends on is not guaranteed to be online.
